@@ -69,6 +69,12 @@ export class TsDemuxer {
       videoTrack.reset()
       audioTrack.reset()
       metadataTrack.reset()
+    } else if (audioTrack.pid === -1 || videoTrack.pid === -1) {
+      // Force PMT re-discovery whenever a stream PID is still unknown.
+      // Some live/buggy streams omit audio (or change its PID) after the
+      // initial segment — a stale _pmtId never re-parses PMT entries, so
+      // new audio data in subsequent segments is silently dropped.
+      this._pmtId = -1
     }
 
     if (!contiguous || discontinuity) {

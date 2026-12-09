@@ -50,7 +50,8 @@ function createDefaultConfig() {
   const fixerConfig: HlsFixerConfig = {
     forceFixLargeGap: false,
     largeGapThreshold: 5,
-    fixHevcDiscontinuity: false
+    fixHevcDiscontinuity: false,
+    fillSilentOnMissingAudio: false
   }
 
   return {
@@ -99,6 +100,19 @@ export function getConfig(cfg: HlsOption = {}): HlsConfig {
   return {
     ...createDefaultConfig(),
     ...overrides,
+    // MSE object URL 绑定方式：
+    // - 'auto': ManagedMediaSource 或 AirPlay-capable WebKit 使用 'source-element'，其他 MediaSource 使用 'src'
+    // - 'source-element': 通过生成的 <source> 挂载，便于 AirPlay fallback source 共存
+    // - 'src': 通过 video.src 挂载
+    mseAttachMode: 'auto',
+    mseLowLatency: true, // mse 低延迟模式渲染 https://issues.chromium.org/issues/41161663
+    fixerConfig: {
+      forceFixLargeGap: false, // 强制修复音视频PTS LargeGap, PTS从0开始
+      largeGapThreshold: 5, // 单位s
+      fixHevcDiscontinuity: false, // CRA 拼接边界转 BLA，并修复跨片 DTS 回退
+      fillSilentOnMissingAudio: false // discontinuity 段无音频时填充静音，防止音视频 desync 卡住
+    },
+    ...cfg,
     media
   }
 }

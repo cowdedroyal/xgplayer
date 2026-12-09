@@ -16,6 +16,7 @@ export interface TsFixerConfig {
   forceFixLargeGap?: boolean
   largeGapThreshold?: number
   fixHevcDiscontinuity?: boolean
+  fillSilentOnMissingAudio?: boolean
 }
 
 export class TsFixer {
@@ -36,6 +37,7 @@ export class TsFixer {
   private _needForceFixLargeGap: boolean | undefined
   private _largeGapThreshold: number
   private _fixHevcDiscontinuity: boolean | undefined
+  private _fillSilentOnMissingAudio: boolean | undefined
   private _lastVideoDts: number | undefined
   private _lastHevcSps: Uint8Array | undefined
   private lastAudioSample: AudioSample | undefined
@@ -69,6 +71,7 @@ export class TsFixer {
     this._largeGapThreshold =
       fixerConfig?.largeGapThreshold || LARGE_AV_FIRST_FRAME_FORCE_FIX_THRESHOLD
     this._fixHevcDiscontinuity = fixerConfig?.fixHevcDiscontinuity
+    this._fillSilentOnMissingAudio = fixerConfig?.fillSilentOnMissingAudio
     this._lastVideoDts = undefined
     this._lastHevcSps = undefined
   }
@@ -100,39 +103,53 @@ export class TsFixer {
 
     // recalc baseDts
     if (discontinuity) {
+      // Reset per-segment state so a discontinuity chunk always starts fresh —
+      // otherwise a LARGE_AUDIO_GAP from the previous segment would poison _audioNextPts / _audioTimestampBreak and corrupt
+      // every subsequent segment. Mirrors the FLV fixer's discontinuity reset.
+      this._audioNextPts = undefined
+      this._videoNextDts = undefined
+      this._audioTimestampBreak = false
+      this._videoTimestampBreak = false
+      this._lastAudioExceptionGapDot = 0
+      this._lastAudioExceptionOverlapDot = 0
+      this._lastAudioExceptionLargeGapDot = 0
+      this._baseDtsInited = false
+
       this._calculateBaseDts(this.audioTrack, this.videoTrack)
-      this._baseDts -= startTime
-      this._baseAudioDts -= startTime
-      this._baseVideoDts -= startTime
-    }
 
-    // id discontinue, recalc nextDts, consider av delta of firstframe
-    if (!contiguous) {
-      /**
-       *  segment.start = min(a, v)
-       *  segment.start
-       *      |
-       *      a
-       *       -- vaDelta --
-       *                   v
-       */
-      this._videoNextDts = vaDelta > 0 ? startTime + vaDelta : startTime
-      this._audioNextPts = vaDelta > 0 ? startTime : startTime - vaDelta
-
-      if (this._needForceFixLargeGap) {
-        this._videoNextDts = 0
-        this._audioNextPts = 0
-      }
-      const vDeltaToNextDts = firstVideoSample
-        ? firstVideoSample.dts - this._baseDts - this._videoNextDts
-        : 0
-      const aDeltaToNextDts = firstAudioSample
-        ? firstAudioSample.pts - this._baseDts - this._audioNextPts
-        : 0
-
-      if (Math.abs(vDeltaToNextDts || aDeltaToNextDts) > MAX_VIDEO_FRAME_DURATION) {
-        this._calculateBaseDts(this.audioTrack, this.videoTrack)
-        this._baseDts -= startTime
+      // When the stream-side audio PTS is far off from video (> largeGapThreshold),
+      // force both audio and video to anchor independently at the playlist
+      // `startTime` so they start in lockstep regardless of the stream's
+      // internal PTS wall-clock or rebase. hls.js uses the same pattern:
+      // `nextAudioTs` is reset on discontinuity and audio samples are rewritten
+      // to start from `videoTimeOffset` (the playlist segment start).
+      //
+      // Before this fix, only a single _baseDts (video side) was used for both
+      // tracks, leaving audio shifted by (audioRawPts - videoRawDts) even
+      // after the gap was "aligned"
+      if (audioTrack.samples.length && videoTrack.samples.length) {
+        const avDeltaAbs = Math.abs(this._baseVideoDts - this._baseAudioDts)
+        if (avDeltaAbs > this._largeGapThreshold * MAX_SILENT_FRAME_DURATION) {
+          this._baseVideoDts -= startTime
+          this._baseAudioDts -= startTime
+          this._baseDts = this._baseVideoDts
+          // Enable per-track baseDts in _fixAudio / _fixVideo so each track
+          // anchors at its own (startTime-aligned) base instead of sharing
+          // a single video-side base.
+          this._needForceFixLargeGap = true
+        } else {
+          this._baseDts = Math.min(this._baseVideoDts, this._baseAudioDts)
+          this._baseDts -= startTime
+          this._baseAudioDts -= startTime
+          this._baseVideoDts -= startTime
+          this._needForceFixLargeGap = false
+        }
+      } else if (audioTrack.samples.length) {
+        this._baseDts = this._baseAudioDts - startTime
+        this._needForceFixLargeGap = false
+      } else if (videoTrack.samples.length) {
+        this._baseDts = this._baseVideoDts - startTime
+        this._needForceFixLargeGap = false
       }
     }
 
@@ -142,6 +159,13 @@ export class TsFixer {
     this._fixAudio(audioTrack)
 
     this._fixVideo(videoTrack)
+
+    // After both tracks are corrected, if this is a discontinuity and the audio
+    // track (AAC only) covers less than the video segment, pad the tail with
+    // silent AAC frames. This handles both the "zero audio samples" case and
+    // the "too few audio samples" case where the producer dropped or truncated
+    // audio on a single discontinuity segment
+    this._padSilentAudioToVideoEnd(discontinuity, audioTrack, vSamples)
 
     if (this.metadataTrack.exist()) {
       const timescale = this.metadataTrack.timescale
@@ -472,6 +496,102 @@ export class TsFixer {
       this._videoTimestampBreak = false
       this._audioTimestampBreak = false
     }
+  }
+
+  /**
+   * After both tracks have had their baseDts corrections applied, ensure the
+   * audio track covers at least the full video segment on a discontinuity.
+   * Fills silent AAC frames from wherever audio currently ends to wherever
+   * video ends, in corrected (post-baseDts) 90kHz-tick space.
+   *
+   * Handles two producer-side failure modes on a discontinuity segment:
+   *   1. No audio samples at all (stream dropped audio for this segment)
+   *   2. Too few audio samples (sparse audio — e.g. 4 samples covering 0.523s
+   *      alongside video that covers 3.569s, as seen in sn:10 of the issue stream)
+   *
+   * In both cases MSE previously ended up with video extending past audio's
+   * last timestamp, and the browser stalls because audio can't catch up.
+   * Mirrors hls.js's strategy of always keeping audio and video buffer
+   * durations aligned on discontinuity by synthesising silence.
+   *
+   * Gated by `fillSilentOnMissingAudio` (default false) because it synthesises
+   * audio content. Only applies to AAC tracks where AAC.getSilentFrame can
+   * produce a codec-appropriate frame.
+   */
+  private _padSilentAudioToVideoEnd(
+    discontinuity: boolean,
+    audioTrack: AudioTrack,
+    vSamples: VideoSample[]
+  ) {
+    if (
+      !discontinuity ||
+      !this._fillSilentOnMissingAudio ||
+      !vSamples.length ||
+      audioTrack.codecType !== AudioCodecType.AAC ||
+      !audioTrack.timescale
+    ) {
+      return
+    }
+
+    const silentFrameData = AAC.getSilentFrame(
+      audioTrack.parsedCodec || audioTrack.codec,
+      audioTrack.channelCount
+    )
+    if (!silentFrameData) return
+
+    if (!audioTrack.sampleDuration) {
+      audioTrack.sampleDuration = AAC.getFrameDuration(audioTrack.timescale, 90000)
+    }
+    const refSampleDuration = audioTrack.sampleDuration
+
+    // Video end in corrected 90kHz ticks — uses the last sample's duration
+    // which _fixVideo just set, so it covers the whole segment.
+    const lastV = vSamples[vSamples.length - 1]
+    const videoEnd = lastV.dts + lastV.duration
+
+    // Audio end: _audioNextPts is only set when _fixAudio processed samples.
+    // Empty audio →  fill from video start. Sparse audio → fill from _audioNextPts.
+    const audioEnd = this._audioNextPts
+    let silentStart: number
+    if (audioEnd === undefined || audioTrack.samples.length === 0) {
+      if (!audioTrack.samples.length && this._audioNextPts === undefined) {
+        // _fixAudio returned immediately on empty samples — anchor silent frames
+        // at the video's corrected first DTS so both tracks start together.
+        silentStart = vSamples[0].dts
+      } else {
+        // Shouldn't happen (samples exist means _audioNextPts was set), but guard.
+        return
+      }
+    } else {
+      silentStart = audioEnd
+    }
+
+    // Need at least one frame of padding; a sub-frame gap still leaves MSE with
+    // an audio-vs-video hole.
+    const gap = videoEnd - silentStart
+    if (gap < refSampleDuration) return
+    const frameCount = Math.ceil(gap / refSampleDuration)
+
+    for (let i = 0; i < frameCount; i++) {
+      const silentPts = Math.floor(silentStart + i * refSampleDuration)
+      const silentSample = new AudioSample(
+        silentPts,
+        silentFrameData,
+        undefined,
+        undefined
+      )
+      audioTrack.samples.push(silentSample)
+    }
+
+    this._audioNextPts = silentStart + frameCount * refSampleDuration
+
+    audioTrack.warnings.push({
+      type: WarningType.AUDIO_FILLED,
+      pts: silentStart / 90,
+      nextPts: silentStart / 90,
+      count: frameCount,
+      refSampleDuration
+    })
   }
 
   private _doFixAudioInternal(

@@ -17,6 +17,7 @@ function defaultOpt() {
     startTime: 0,
     fixerConfig: {
       forceFixLargeGap: true,
+      fillSilentOnMissingAudio: true,
       largeGapThreshold: 5,
       fixHevcDiscontinuity: true
     }
