@@ -77,21 +77,29 @@ export class TsDemuxer {
       this._pmtId = -1
     }
 
+    // Track-level per-call reset: a single demux() invocation corresponds to
+    // one segment's worth of TS data, so samples / warnings are always fresh.
+    // Previously these were only cleared in the contiguous branch, which left
+    // stale pre-seek samples in place when contiguous=false && discontinuity=false
+    // (seek within the same playlist continuity).
+    videoTrack.samples = []
+    audioTrack.samples = []
+    metadataTrack.seiSamples = []
+    videoTrack.warnings = []
+    audioTrack.warnings = []
+
     if (!contiguous || discontinuity) {
+      // Packet-assembly buffers: not safe to keep across a seek or explicit
+      // discontinuity — they may contain fragments that don't belong to the
+      // new segment start.
       this._remainingPacketData = null
       this._videoPesData = []
       this._audioPesData = []
-    } else {
-      videoTrack.samples = []
-      audioTrack.samples = []
-      metadataTrack.seiSamples = []
-      videoTrack.warnings = []
-      audioTrack.warnings = []
-
-      if (this._remainingPacketData) {
-        data = concatUint8Array(this._remainingPacketData, data)
-        this._remainingPacketData = null
-      }
+    } else if (this._remainingPacketData) {
+      // Contiguous load — the last <188-byte tail of the previous call may
+      // belong to the first TS packet of this one; prepend it before parsing.
+      data = concatUint8Array(this._remainingPacketData, data)
+      this._remainingPacketData = null
     }
 
     let dataLen = data.length

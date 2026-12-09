@@ -151,6 +151,49 @@ export class TsFixer {
         this._baseDts = this._baseVideoDts - startTime
         this._needForceFixLargeGap = false
       }
+    } else if (!contiguous) {
+      // Seek within the same continuity scope — playlist didn't emit a
+      // discontinuity marker but the transmuxer still jumps to a segment
+      // whose sample timestamps bear no relation to the previous chunk.
+      // Without this resync, stale _audioNextPts / _videoNextDts from the
+      // pre-seek position produce false-positive gap/overlap corrections
+      // in _fixAudio / _fixVideo (e.g. audio-frame drops or LARGE_AUDIO_GAP
+      // warnings from a large negative delta that is really just "we went
+      // backwards in timeline").
+      //
+      // Unlike the discontinuity block above, we do NOT reset the full
+      // per-segment state (timestamp-break flags, exception throttles,
+      // _baseDtsInited) because playlist continuity is preserved — only the
+      // baseDts anchor, nextPts counters, and _needForceFixLargeGap need
+      // rebasing to playlist time using the same per-track-vs-shared decision
+      // as the discontinuity path, since the stream's audio/video offset may
+      // have shifted across the seek target even though the playlist CC
+      // didn't change.
+      this._audioNextPts = undefined
+      this._videoNextDts = undefined
+      this._calculateBaseDts(this.audioTrack, this.videoTrack)
+
+      if (audioTrack.samples.length && videoTrack.samples.length) {
+        const avDeltaAbs = Math.abs(this._baseVideoDts - this._baseAudioDts)
+        if (avDeltaAbs > this._largeGapThreshold * MAX_SILENT_FRAME_DURATION) {
+          this._baseVideoDts -= startTime
+          this._baseAudioDts -= startTime
+          this._baseDts = this._baseVideoDts
+          this._needForceFixLargeGap = true
+        } else {
+          this._baseDts = Math.min(this._baseVideoDts, this._baseAudioDts)
+          this._baseDts -= startTime
+          this._baseAudioDts -= startTime
+          this._baseVideoDts -= startTime
+          this._needForceFixLargeGap = false
+        }
+      } else if (audioTrack.samples.length) {
+        this._baseDts = this._baseAudioDts - startTime
+        this._needForceFixLargeGap = false
+      } else if (videoTrack.samples.length) {
+        this._baseDts = this._baseVideoDts - startTime
+        this._needForceFixLargeGap = false
+      }
     }
 
     this._resetBaseDtsWhenStreamBreaked()
