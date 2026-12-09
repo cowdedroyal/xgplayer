@@ -839,7 +839,7 @@ export class Hls extends EventEmitter {
 
       if (hadBoth && nowOnlyOne) {
         logger.warn(
-          `seek 后音视频双轨变单轨 (video=${this._lastHadVideo}→${trackInfo.hasVideo}, audio=${this._lastHadAudio}→${trackInfo.hasAudio})，重新加载`
+          `seek track change (video=${this._lastHadVideo}→${trackInfo.hasVideo}, audio=${this._lastHadAudio}→${trackInfo.hasAudio})，重新加载`
         )
         this._pendingSeekTrackRecover = false
         this._lastHadVideo = trackInfo.hasVideo
