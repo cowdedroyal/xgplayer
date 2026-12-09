@@ -373,4 +373,67 @@ describe('Hls', () => {
     expect(clearAllBuffer).toHaveBeenCalled()
     expect(hls.currentStream).toBe(streams[1])
   })
+
+  test('switches cleanly when seek lands on a segment whose tracks mismatch active MSE', async () => {
+    const localMedia = document.createElement('video')
+    localMedia.currentTime = 24.7
+    const hls = new Hls({ media: localMedia, url: 'https://example.com/timeshift.m3u8' })
+    const seg = {
+      sn: 6,
+      cc: 0,
+      start: 24,
+      duration: 4,
+      end: 28,
+      url: 'sn6.ts',
+      parentUrl: 'https://example.com/timeshift.m3u8'
+    }
+
+    hls._playlist.nextSegment = seg
+    hls._playlist.getAudioSegment = jest.fn()
+    hls._playlist.checkSegmentTrackChange = jest.fn().mockReturnValue(seg)
+    hls._bufferService.nbSb = 2
+    hls._bufferService.activeTracks = { hasVideo: true, hasAudio: true }
+
+    jest.spyOn(hls, '_reqAndBufferSegment').mockResolvedValue(true)
+    const switchURL = jest.spyOn(hls, 'switchURL').mockResolvedValue(undefined)
+
+    const result = await hls._loadSegmentDirect(true)
+
+    expect(result).toBe(false)
+    expect(hls._segmentProcessing).toBe(false)
+    expect(switchURL).toHaveBeenCalledWith('https://example.com/timeshift.m3u8', 24.7)
+    expect(moveSegmentPointer).not.toHaveBeenCalled()
+  })
+
+  test('does not check track change during _loadSegmentDirect when preloading future segments', async () => {
+    const localMedia = document.createElement('video')
+    localMedia.currentTime = 10
+    const hls = new Hls({ media: localMedia, url: 'https://example.com/timeshift.m3u8' })
+    const futureSeg = {
+      sn: 10,
+      cc: 0,
+      start: 40,
+      duration: 4,
+      end: 44,
+      url: 'sn10.ts',
+      parentUrl: 'https://example.com/timeshift.m3u8'
+    }
+
+    hls._playlist.nextSegment = futureSeg
+    hls._playlist.getAudioSegment = jest.fn()
+    const checkTrackChange = jest.fn().mockReturnValue(futureSeg)
+    hls._playlist.checkSegmentTrackChange = checkTrackChange
+    hls._bufferService.nbSb = 1
+    hls._bufferService.activeTracks = { hasVideo: true, hasAudio: false }
+
+    jest.spyOn(hls, '_reqAndBufferSegment').mockResolvedValue(true)
+    const switchURL = jest.spyOn(hls, 'switchURL').mockResolvedValue(undefined)
+
+    const result = await hls._loadSegmentDirect(true)
+
+    expect(result).toBe(true)
+    expect(checkTrackChange).not.toHaveBeenCalled()
+    expect(switchURL).not.toHaveBeenCalled()
+    expect(moveSegmentPointer).toHaveBeenCalled()
+  })
 })

@@ -93,6 +93,7 @@ export class Hls extends EventEmitter {
 
   private _switchUrlOpts: SwitchUrlOptions | null = null
   private _urlSwitching = false
+  private _trackChangeSwitching = false
   private _isProcessQuotaExceeded = false
   private _disconnectTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -730,6 +731,13 @@ export class Hls extends EventEmitter {
     if (appended) {
       const media = this.media
       if (!media) return false
+
+      const currentTime = media.currentTime
+      const coversPlaybackPosition = currentTime >= seg.start && currentTime < seg.end
+      if (coversPlaybackPosition && this._checkStreamTrackChange(currentTime)) {
+        return false
+      }
+
       const bufferEnd = this.bufferInfo().end
       if (
         this.isLive &&
@@ -928,7 +936,10 @@ export class Hls extends EventEmitter {
 
     this._segmentProcessing = false
     if (!info.end || this.isLive) {
-      await this._loadSegmentDirect(true)
+      const loaded = await this._loadSegmentDirect(true)
+      if (!loaded && this._trackChangeSwitching) return
+    } else if (this._checkStreamTrackChange(seekTime)) {
+      return
     }
     this._startTick()
   }
@@ -978,18 +989,43 @@ export class Hls extends EventEmitter {
       this._seiService?.throw(media.currentTime, this.isLive)
     }
 
-    if (cfg.allowedStreamTrackChange && !cfg.softDecode && media.readyState) {
+    if (media.readyState) {
       this._checkStreamTrackChange(media.currentTime)
     }
   }
 
-  private _checkStreamTrackChange(time: number) {
+  private _checkStreamTrackChange(time: number): boolean {
+    if (
+      !this.config.allowedStreamTrackChange ||
+      this.config.softDecode ||
+      this._trackChangeSwitching ||
+      this._urlSwitching ||
+      !this.config.url ||
+      !(this._bufferService.nbSb > 0)
+    ) {
+      return false
+    }
     const changedSeg = this._playlist.checkSegmentTrackChange(
       time,
-      this._bufferService.nbSb
+      this._bufferService.nbSb,
+      this._bufferService.activeTracks
     )
-    if (!changedSeg) return
-    if (this.config.url) this.switchURL(this.config.url, changedSeg.start + 0.2)
+    if (!changedSeg) return false
+
+    const isCurrentSeg = time >= changedSeg.start && time < changedSeg.end
+    const targetTime = isCurrentSeg
+      ? time
+      : changedSeg.start + Math.min(0.2, changedSeg.duration / 2)
+
+    this._trackChangeSwitching = true
+    void this.switchURL(this.config.url, targetTime)
+      .catch((error) => {
+        logger.warn('stream track change switch failed', error)
+      })
+      .finally(() => {
+        this._trackChangeSwitching = false
+      })
+    return true
   }
 
   /**
