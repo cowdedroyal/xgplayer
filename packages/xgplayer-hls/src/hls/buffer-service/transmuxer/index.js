@@ -1,11 +1,5 @@
-import { concatUint8Array, ERR, Logger, StreamingError } from 'xgplayer-streaming-shared'
-import {
-  FMP4Demuxer,
-  FMP4Remuxer,
-  TrackType,
-  TsDemuxer,
-  WarningType
-} from 'xgplayer-transmuxer'
+import { ERR, Logger, StreamingError, concatUint8Array } from 'xgplayer-streaming-shared'
+import { FMP4Demuxer, FMP4Remuxer, TrackType, TsDemuxer, WarningType } from 'xgplayer-transmuxer'
 import { Event } from '../../constants'
 
 const logger = new Logger('Transmuxer')
@@ -13,28 +7,20 @@ const logger = new Logger('Transmuxer')
 export class Transmuxer {
   _initSegmentId = ''
 
-  constructor(hls, isMP4, needRemux, fixerConfig) {
+  constructor (hls, isMP4, needRemux, fixerConfig) {
     this.hls = hls
-    this._demuxer = isMP4
-      ? new FMP4Demuxer()
-      : new TsDemuxer(null, null, null, fixerConfig)
+    this._demuxer = isMP4 ? new FMP4Demuxer() : new TsDemuxer(null, null, null, fixerConfig)
     this._isMP4 = isMP4
-    if (needRemux)
-      this._remuxer = new FMP4Remuxer(this._demuxer.videoTrack, this._demuxer.audioTrack)
+    if (needRemux) this._remuxer = new FMP4Remuxer(this._demuxer.videoTrack, this._demuxer.audioTrack)
   }
 
-  transmux(videoChunk, audioChunk, discontinuity, contiguous, startTime, needInit) {
+  transmux (videoChunk, audioChunk, discontinuity, contiguous, startTime, needInit) {
     const demuxer = this._demuxer
     try {
       if (this._isMP4) {
         demuxer.demux(videoChunk, audioChunk)
       } else {
-        demuxer.demuxAndFix(
-          concatUint8Array(videoChunk, audioChunk),
-          discontinuity,
-          contiguous,
-          startTime
-        )
+        demuxer.demuxAndFix(concatUint8Array(videoChunk, audioChunk), discontinuity, contiguous, startTime)
       }
     } catch (error) {
       throw new StreamingError(ERR.DEMUX, ERR.SUB_TYPES.HLS, error)
@@ -64,7 +50,7 @@ export class Transmuxer {
 
     this._fireEvents(videoTrack, audioTrack, metadataTrack, discontinuity || needInit)
 
-    this.hls.emit(Event.DEMUXED_TRACK, { videoTrack, audioTrack })
+    this.hls.emit(Event.DEMUXED_TRACK, {videoTrack, audioTrack})
 
     if (this._remuxer) {
       // LG webos5.4系统上发现, 直播流开启low latency mode渲染的话，出首帧后需要等一段时间才触发loadeddata、canplay事件,影响首帧统计
@@ -75,14 +61,14 @@ export class Transmuxer {
       }
 
       try {
-        const { videoInitSegment, videoSegment, audioInitSegment, audioSegment } =
-          this._remuxer.remux(needInit)
-        const v = videoSegment
-          ? concatUint8Array(videoInitSegment, videoSegment)
-          : undefined
-        const a = audioSegment
-          ? concatUint8Array(audioInitSegment, audioSegment)
-          : undefined
+        const {
+          videoInitSegment,
+          videoSegment,
+          audioInitSegment,
+          audioSegment
+        } = this._remuxer.remux(needInit)
+        const v = videoSegment ? concatUint8Array(videoInitSegment, videoSegment) : undefined
+        const a = audioSegment ? concatUint8Array(audioInitSegment, audioSegment) : undefined
         return [
           v ? { ...vParsed, data: v } : undefined,
           a ? { ...aParsed, data: a } : undefined
@@ -95,11 +81,11 @@ export class Transmuxer {
     }
   }
 
-  _fireEvents(videoTrack, audioTrack, metadataTrack, discontinuity) {
+  _fireEvents (videoTrack, audioTrack, metadataTrack, discontinuity) {
     const tracks = [videoTrack, audioTrack]
     let logCC = `discontinuity: ${discontinuity}`
 
-    tracks.forEach((track) => {
+    tracks.forEach(track => {
       if (track.samples?.length) {
         logCC += `; ${track.samples.length} ${
           track.type === TrackType.VIDEO ? 'video' : 'audio'
@@ -118,20 +104,23 @@ export class Transmuxer {
             codec: track.codec,
             timescale: track.timescale,
             baseDts: track.baseDts,
-            ...(track.type === TrackType.VIDEO
-              ? { width: track.width, height: track.height, sarRatio: track.sarRatio }
+            ... (track.type === TrackType.VIDEO
+              ? {width: track.width,
+                height: track.height,
+                sarRatio: track.sarRatio
+              }
               : {
-                  codec: track.codec,
-                  channelCount: track.channelCount,
-                  sampleRate: track.sampleRate
-                })
+                codec: track.codec,
+                channelCount: track.channelCount,
+                sampleRate: track.sampleRate
+              })
           }
         })
       }
     })
     logger.debug(logCC)
 
-    videoTrack.warnings.forEach((warn) => {
+    videoTrack.warnings.forEach(warn => {
       let type
       switch (warn.type) {
         case WarningType.LARGE_AV_SHIFT:
@@ -150,7 +139,7 @@ export class Transmuxer {
       logger.warn('video exception', warn)
     })
 
-    audioTrack.warnings.forEach((warn) => {
+    audioTrack.warnings.forEach(warn => {
       let type
       switch (warn.type) {
         case WarningType.LARGE_AUDIO_GAP:
@@ -175,7 +164,7 @@ export class Transmuxer {
       }
     })
 
-    metadataTrack.seiSamples.forEach((sei) => {
+    metadataTrack.seiSamples.forEach(sei => {
       this.hls.emit(Event.SEI, {
         ...sei,
         originPts: sei.originPts / 90, // sei 统一时间单位为毫秒
