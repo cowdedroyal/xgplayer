@@ -862,21 +862,13 @@ export class Hls extends EventEmitter {
 
   /**
    * Seek 后检测到"音视频双轨变单轨"，从当前 seek 位置重新加载。
-   * 只清 seek 位置以前的 buffer（避免把 seek 目标段自身也清掉），
-   * 保留 seek 以后已经正确写入的 MSE source buffer 时间线。
+   * 统一走 load → _reset(false) 全量重置路径，与 switchURL non-seamless 分支收敛。
    */
   private async _onTrackRecoverReload(seekStart: number) {
     try {
-      await this._clear()
-      const media = this.media
-      if (!media) return
-      await this._bufferService.reset(false)
-      await this._bufferService.removeBuffer(0, seekStart + 0.1)
-
-      const targetStart = seekStart
+      this.config.startTime = seekStart
       this._urlSwitching = false
       this._switchUrlOpts = null
-      this.config.startTime = targetStart
       await this.load(this.config.url)
     } catch (error) {
       logger.warn('track recover reload failed', error)

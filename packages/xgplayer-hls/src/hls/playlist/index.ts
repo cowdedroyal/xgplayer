@@ -216,8 +216,10 @@ export class Playlist {
 
     if (!seg.hasAudio && !seg.hasVideo) return
 
-    // when seek
-    if (nbSb !== 2 && seg.hasAudio && seg.hasVideo) return seg
+    // when seek: MSE source-buffer track count ≠ playlist-declared track count
+    const segDualTrack = seg.hasAudio && seg.hasVideo
+    if (nbSb !== 2 && segDualTrack) return seg            // 1→2: 缺源缓冲区
+    if (nbSb === 2 && !segDualTrack) return seg           // 2→1: 多了源缓冲区
 
     // continuous play
     if (seg.end - cTime > 0.3) return
