@@ -96,6 +96,13 @@ export class Hls extends EventEmitter {
   private _isProcessQuotaExceeded = false
   private _disconnectTimer: ReturnType<typeof setTimeout> | undefined
 
+  // Track seek + previous segment track presence so we can detect "dual-track
+  // → single-track" corruption after a seek (producer-side audio PTS jump
+  // leaves the TS effectively audio-less on seek replay).
+  private _pendingSeekTrackRecover = false
+  private _lastHadVideo: boolean | null = null
+  private _lastHadAudio: boolean | null = null
+
   constructor(cfg: HlsOption = {}) {
     super()
     this.config = cfg = getConfig(cfg)
@@ -803,7 +810,7 @@ export class Hls extends EventEmitter {
       )
       start = segStart
     }
-    await this._bufferService.appendBuffer(
+    const trackInfo = await this._bufferService.appendBuffer(
       seg,
       audioSeg,
       data[0],
@@ -813,11 +820,67 @@ export class Hls extends EventEmitter {
       start
     )
     this.emit(Event.APPEND_COST, { elapsed: Date.now() - before, url: seg.url })
+
+    // Detect dual-track → single-track corruption after a seek.
+    // Producer-side audio PTS discontinuity on a TS stream can leave the
+    // demuxed segment effectively audio-less (or video-less) even though
+    // the m3u8 declares both tracks. When this happens on a seek replay,
+    // a simple resume never recovers — reload from URL instead.
+    //
+    // Only fires when:
+    //   1. We just did a seek (_pendingSeekTrackRecover set in _onSeeking)
+    //   2. The *previous* segment had both tracks
+    //   3. This segment has only one
+    if (trackInfo && this._pendingSeekTrackRecover) {
+      const hadBoth = this._lastHadVideo === true && this._lastHadAudio === true
+      const nowOnlyOne =
+        trackInfo.hasVideo !== trackInfo.hasAudio &&
+        (trackInfo.hasVideo || trackInfo.hasAudio)
+
+      if (hadBoth && nowOnlyOne) {
+        logger.warn(
+          `seek 后音视频双轨变单轨 (video=${this._lastHadVideo}→${trackInfo.hasVideo}, audio=${this._lastHadAudio}→${trackInfo.hasAudio})，重新加载`
+        )
+        this._pendingSeekTrackRecover = false
+        this._lastHadVideo = trackInfo.hasVideo
+        this._lastHadAudio = trackInfo.hasAudio
+        await this._onTrackRecoverReload(start)
+        return false
+      }
+    }
+
+    this._lastHadVideo = trackInfo?.hasVideo ?? null
+    this._lastHadAudio = trackInfo?.hasAudio ?? null
+    this._pendingSeekTrackRecover = false
+
     const removeEnd = this._getBackBufferEvictionEnd(this.config.bufferBehind)
     await this._bufferService.evictBuffer(removeEnd)
     this._prevSegCc = cc
     this._prevSegSn = sn
     return true
+  }
+
+  /**
+   * Seek 后检测到"音视频双轨变单轨"，从当前 seek 位置重新加载。
+   * 只清 seek 位置以前的 buffer（避免把 seek 目标段自身也清掉），
+   * 保留 seek 以后已经正确写入的 MSE source buffer 时间线。
+   */
+  private async _onTrackRecoverReload(seekStart: number) {
+    try {
+      await this._clear()
+      const media = this.media
+      if (!media) return
+      await this._bufferService.reset(false)
+      await this._bufferService.removeBuffer(0, seekStart + 0.1)
+
+      const targetStart = seekStart
+      this._urlSwitching = false
+      this._switchUrlOpts = null
+      this.config.startTime = targetStart
+      await this.load(this.config.url)
+    } catch (error) {
+      logger.warn('track recover reload failed', error)
+    }
   }
 
   /**
@@ -920,6 +983,8 @@ export class Hls extends EventEmitter {
       return
 
     logger.debug('seek to', seekTime, seg)
+
+    this._pendingSeekTrackRecover = true
 
     this._playlist.setNextSegmentByIndex(segIndex)
 

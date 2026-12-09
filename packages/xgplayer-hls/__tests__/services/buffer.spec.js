@@ -165,7 +165,7 @@ describe('BufferService', () => {
       true,
       0
     )
-    expect(result).toHaveLength(0)
+    expect(result).toEqual({ hasVideo: false, hasAudio: false })
   })
 
   test('appendBuffer directAppend should align timeline by timestampOffset', async () => {

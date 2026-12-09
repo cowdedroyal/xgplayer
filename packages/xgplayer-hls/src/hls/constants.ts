@@ -4,6 +4,7 @@ export const Event = {
   ...EVENT,
   STREAM_PARSED: 'core.streamparsed',
   NO_AUDIO_TRACK: 'core.noaudiotrack',
+  NO_VIDEO_TRACK: 'core.novideotrack',
   SUBTITLE_SEGMENTS: 'core.subtitlesegments',
   SUBTITLE_PLAYLIST: 'core.subtitleplaylist',
   SEI_PAYLOAD_TIME: 'core.seipayloadtime',

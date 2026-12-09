@@ -208,7 +208,12 @@ export class BufferService {
       if (videoChunk) p.push(this._mse.append(MSE.VIDEO, videoChunk))
       if (audioChunk) p.push(this._mse.append(MSE.AUDIO, audioChunk))
       this._needInitSegment = false
-      return Promise.all(p).then(afterAppend)
+      const hasVideo = !!videoChunk?.length
+      const hasAudio = !!audioChunk?.length
+      return Promise.all(p).then(() => {
+        afterAppend()
+        return { hasVideo, hasAudio }
+      })
     }
     const needInit = this._needInitSegment || discontinuity
     const [video, audio] = this._transmuxer.transmux(
@@ -220,6 +225,11 @@ export class BufferService {
       this._needInitSegment || discontinuity
     )
 
+    // remuxer 路径下 video/audio 是 fMP4 数据（有数据即 truthy），
+    // softDecode 路径下是 Track 对象（永远 truthy，需看 samples）
+    const hasVideo = this._softVideo ? video?.samples?.length > 0 : !!video
+    const hasAudio = this._softVideo ? audio?.samples?.length > 0 : !!audio
+
     if (audioChunk && audioSegment) {
       audioSegment?.setTrackExist(false, true)
     }
@@ -229,11 +239,13 @@ export class BufferService {
     }
 
     if (!audioSegment) {
-      segment?.setTrackExist(!!video, !!audio)
+      segment?.setTrackExist(hasVideo, hasAudio)
     }
 
-    if (video && !audio) {
+    if (hasVideo && !hasAudio) {
       this.hls.emit(Event.NO_AUDIO_TRACK)
+    } else if (!hasVideo && hasAudio) {
+      this.hls.emit(Event.NO_VIDEO_TRACK)
     }
 
     if (this._softVideo) {
@@ -241,6 +253,7 @@ export class BufferService {
       this._needInitSegment = false
 
       afterAppend()
+      return { hasVideo, hasAudio }
     } else if (this._mse) {
       const isFirstAppend = !this._sourceCreated
       if (isFirstAppend) {
@@ -266,7 +279,7 @@ export class BufferService {
 
       const ret = Promise.all(p)
       ret.then(afterAppend)
-      return ret
+      return ret.then(() => ({ hasVideo, hasAudio }))
     }
   }
 
