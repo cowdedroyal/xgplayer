@@ -821,30 +821,33 @@ export class Hls extends EventEmitter {
     )
     this.emit(Event.APPEND_COST, { elapsed: Date.now() - before, url: seg.url })
 
-    // Detect dual-track → single-track corruption after a seek.
-    // Producer-side audio PTS discontinuity on a TS stream can leave the
-    // demuxed segment effectively audio-less (or video-less) even though
-    // the m3u8 declares both tracks. When this happens on a seek replay,
-    // a simple resume never recovers — reload from URL instead.
-    //
-    // Only fires when:
-    //   1. We just did a seek (_pendingSeekTrackRecover set in _onSeeking)
-    //   2. The *previous* segment had both tracks
-    //   3. This segment has only one
+    // Detect track presence mismatch after seek. Two complementary checks:
+    //   A. playlist-declared track count vs MSE source-buffer count
+    //      (covers legit 1↔2 playlist track switches)
+    //   B. demuxed output vs previous demuxed output
+    //      (covers producer PTS bugs where TS is effectively single-track
+    //       even though m3u8 still declares both tracks)
     if (trackInfo && this._pendingSeekTrackRecover) {
+      const mismatchedSeg = this._playlist.checkSegmentTrackChange(
+        start,
+        this._bufferService.nbSb
+      )
+
       const hadBoth = this._lastHadVideo === true && this._lastHadAudio === true
       const nowOnlyOne =
         trackInfo.hasVideo !== trackInfo.hasAudio &&
         (trackInfo.hasVideo || trackInfo.hasAudio)
+      const demuxChanged = hadBoth && nowOnlyOne
 
-      if (hadBoth && nowOnlyOne) {
+      if (mismatchedSeg || demuxChanged) {
+        const targetStart = mismatchedSeg ? mismatchedSeg.start + 0.2 : start
         logger.warn(
-          `seek track change (video=${this._lastHadVideo}→${trackInfo.hasVideo}, audio=${this._lastHadAudio}→${trackInfo.hasAudio})，重新加载`
+          `seek track change detected (playlist=${!!mismatchedSeg}, demux=${demuxChanged}, video=${this._lastHadVideo}→${trackInfo.hasVideo}, audio=${this._lastHadAudio}→${trackInfo.hasAudio})，重新加载`
         )
         this._pendingSeekTrackRecover = false
         this._lastHadVideo = trackInfo.hasVideo
         this._lastHadAudio = trackInfo.hasAudio
-        await this._onTrackRecoverReload(start)
+        await this._onTrackRecoverReload(targetStart)
         return false
       }
     }
